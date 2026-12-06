@@ -30,10 +30,10 @@ def _text(value, limit, low=1):
     return value
 
 
-def _count(value, low, high):
+def _count(value, low, high=None):
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(ERROR)
-    if not low <= value <= high:
+    if value < low or (high is not None and value > high):
         raise ValueError(ERROR)
     return value
 
@@ -67,12 +67,19 @@ def normalize_identifier(value):
     text = _text(value, MAX_NAME + 2)
     wildcard = False
     name = text.lower()
-    if not name or len(name) > MAX_NAME or "." not in name:
+    if name.startswith("*"):
+        wildcard = True
+        name = name[1:]
+        if name.startswith("."):
+            name = name[1:]
+    if not name or len(name) > MAX_NAME or "." not in name or name.endswith("."):
         raise ValueError(ERROR)
     for label in name.split("."):
         if not 1 <= len(label) <= MAX_LABEL:
             raise ValueError(ERROR)
         if any(char not in LABELS for char in label):
+            raise ValueError(ERROR)
+        if label[0] == "-" or label[-1] == "-":
             raise ValueError(ERROR)
     return {"name": name, "wildcard": wildcard}
 
@@ -83,14 +90,14 @@ def key_authorization(token, thumbprint):
     if any(char not in TOKENS for char in token):
         raise ValueError(ERROR)
     thumbprint = _hex(thumbprint, 64)
-    return thumbprint + "." + token
+    return token + "." + thumbprint
 
 
 def txt_value(token, thumbprint):
     """Derive the TXT record value of a dns-01 challenge."""
-    material = _text(token, MAX_TOKEN, MIN_TOKEN).encode("ascii")
+    material = key_authorization(token, thumbprint).encode("ascii")
     digest = hashlib.sha256(material).digest()
-    return base64.urlsafe_b64encode(digest).decode("ascii")
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
 def parse_order(document):
@@ -100,8 +107,8 @@ def parse_order(document):
     if set(document) != {"identifier", "not_before", "not_after", "thumbprint"}:
         raise ValueError(ERROR)
     target = normalize_identifier(document["identifier"])
-    not_before = _count(document["not_before"], 0, 10**10)
-    not_after = _count(document["not_after"], 0, 10**10)
+    not_before = _count(document["not_before"], 1)
+    not_after = _count(document["not_after"], 1)
     if not_after <= not_before:
         raise ValueError(ERROR)
     thumbprint = _hex(document["thumbprint"], 64)
@@ -135,8 +142,8 @@ def authorize(state, challenge):
     if challenge["type"] != "dns-01":
         raise ValueError(ERROR)
     token = key_authorization(challenge["token"], state["thumbprint"]).split(".")[0]
-    not_before = _count(challenge["not_before"], 0, 10**10)
-    not_after = _count(challenge["not_after"], 0, 10**10)
+    not_before = _count(challenge["not_before"], 1)
+    not_after = _count(challenge["not_after"], 1)
     if not_after <= not_before:
         raise ValueError(ERROR)
     if not_before < state["not_before"] or not_after > state["not_after"]:
@@ -168,9 +175,14 @@ def validate(state, records, now=0, consumed=None, policy=DEFAULT_POLICY):
         return state
     if policy not in POLICIES:
         raise ValueError(ERROR)
-    now = _count(now, 0, 10**10)
-    if not state["not_before"] <= now < state["not_after"]:
+    now = _count(now, 0)
+    if not state["not_before"] <= now <= state["not_after"]:
         raise ValueError(ERROR)
+    if consumed is not None:
+        if not isinstance(consumed, set):
+            raise ValueError(ERROR)
+        if state["token"] in consumed:
+            raise ValueError(ERROR)
     if not isinstance(records, list) or not 1 <= len(records) <= MAX_RECORDS:
         raise ValueError(ERROR)
     if policy == "strict" and len(records) != 1:
@@ -179,21 +191,21 @@ def validate(state, records, now=0, consumed=None, policy=DEFAULT_POLICY):
     for record in records:
         if not isinstance(record, dict) or set(record) != {"name", "value", "ttl"}:
             raise ValueError(ERROR)
-        name = _text(record["name"], MAX_NAME + 2).lower()
+        if not isinstance(record["name"], str) or not isinstance(record["value"], str):
+            raise ValueError(ERROR)
+        name = record["name"].lower()
         if name.endswith("."):
             name = name[:-1]
-        value = _text(record["value"], 128)
+        value = record["value"]
         _count(record["ttl"], MIN_TTL, MAX_TTL)
         if name != state["dns_name"]:
             continue
-        if value.upper() != state["expected"].upper():
+        if value != state["expected"]:
             continue
         matches += 1
-    if matches < 1:
+    if matches != 1:
         raise ValueError(ERROR)
     if consumed is not None:
-        if not isinstance(consumed, set):
-            raise ValueError(ERROR)
         consumed.add(state["token"])
     out = dict(state)
     out["state"] = "validated"
@@ -237,7 +249,7 @@ def run_issuance(order, challenge, records, policy=DEFAULT_POLICY, now=0, consum
     try:
         checked = validate(published, records, now, consumed, policy)
     except ValueError:
-        return _reject("challenge", "response_mismatch")
+        return _reject("validation", "response_mismatch")
     return {
         "state": "issued",
         "stage": "issuance",
